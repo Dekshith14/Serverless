@@ -1,183 +1,110 @@
-import time
-import statistics
-import matplotlib.pyplot as plt
-import numpy as np
-from pathlib import Path
-import os
-import json
+from __future__ import annotations
 
-from execution_engine.docker_engine import DockerExecutionEngine
-from execution_engine.gvisor_engine import GVisorExecutionEngine
+import statistics
+from typing import Any, Dict, List, Optional
+
+from execution_engine.manager import ExecutionManager
+
+
+def _percentile(sorted_vals: List[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return round(sorted_vals[0], 3)
+    k = (len(sorted_vals) - 1) * (pct / 100.0)
+    f = int(k)
+    c = min(f + 1, len(sorted_vals) - 1)
+    if f == c:
+        return round(sorted_vals[f], 3)
+    val = sorted_vals[f] + (sorted_vals[c] - sorted_vals[f]) * (k - f)
+    return round(val, 3)
+
 
 class PerformanceComparison:
     """
-    A class to compare the performance of different virtualization technologies
+    Benchmarks a function across available runtimes (`process`, `docker`, `gvisor`)
+    and computes cold start vs. warm P50/P95/mean/stddev telemetry.
     """
-    def __init__(self):
-        """
-        Initialize the engines for comparison
-        """
-        self.docker_engine = DockerExecutionEngine()
-        self.gvisor_engine = GVisorExecutionEngine()
-        self.results_dir = Path(__file__).parent.parent / "docs" / "performance"
-        
-        # Create results directory if it doesn't exist
-        os.makedirs(self.results_dir, exist_ok=True)
-    
-    def run_benchmark(self, function, event_data, iterations=10):
-        """
-        Run benchmark tests comparing Docker and gVisor
-        """
-        print(f"Running benchmark for function {function.name} ({function.id})")
-        print(f"Iterations: {iterations}")
-        
-        # Build Docker image if needed
-        if not function.container_image:
-            print("Building Docker image...")
-            function.container_image = self.docker_engine.build_function_image(function)
-        
-        # Build gVisor image
-        print("Building gVisor image...")
-        gvisor_image = self.gvisor_engine.build_function_image(function)
-        
-        # Results storage
-        docker_times = []
-        gvisor_times = []
-        
-        # Warm-up run (not counted)
-        print("Performing warm-up run...")
-        self.docker_engine.execute_function(function, event_data)
-        
-        # Run Docker benchmarks
-        print("Running Docker benchmarks...")
-        for i in range(iterations):
-            start_time = time.time()
-            self.docker_engine.execute_function(function, event_data)
-            end_time = time.time()
-            execution_time = (end_time - start_time) * 1000  # Convert to milliseconds
-            docker_times.append(execution_time)
-            print(f"Docker iteration {i+1}: {execution_time:.2f}ms")
-        
-        # Update function container image for gVisor
-        original_image = function.container_image
-        function.container_image = gvisor_image
-        
-        # Run gVisor benchmarks
-        print("Running gVisor benchmarks...")
-        for i in range(iterations):
-            start_time = time.time()
-            self.gvisor_engine.execute_function(function, event_data)
-            end_time = time.time()
-            execution_time = (end_time - start_time) * 1000  # Convert to milliseconds
-            gvisor_times.append(execution_time)
-            print(f"gVisor iteration {i+1}: {execution_time:.2f}ms")
-        
-        # Restore original image
-        function.container_image = original_image
-        
-        # Calculate statistics
-        docker_avg = statistics.mean(docker_times)
-        gvisor_avg = statistics.mean(gvisor_times)
-        docker_std = statistics.stdev(docker_times) if len(docker_times) > 1 else 0
-        gvisor_std = statistics.stdev(gvisor_times) if len(gvisor_times) > 1 else 0
-        
-        # Create results dictionary
-        results = {
+
+    def __init__(self, manager: Optional[ExecutionManager] = None):
+        self.manager = manager or ExecutionManager()
+
+    def run_benchmark(
+        self,
+        function,
+        event_data: Any,
+        iterations: int = 5,
+        runtimes: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        iterations = max(2, min(int(iterations), 50))
+        available = self.manager.available_runtime_ids()
+        if runtimes:
+            selected = [self.manager.normalize_runtime(r) for r in runtimes if self.manager.normalize_runtime(r) in available]
+        else:
+            selected = available
+
+        if not selected:
+            raise RuntimeError("No execution runtimes available for benchmarking")
+
+        runtime_results: Dict[str, Any] = {}
+        for rt in selected:
+            # Force cold start on first iteration by clearing cached pool/workspace
+            if rt == "process":
+                self.manager.process_engine.cleanup_function(function.id)
+            elif rt == "docker":
+                self.manager.docker_engine.invalidate_pool(function.id)
+                if not getattr(function, "container_image", None):
+                    function.container_image = self.manager.docker_engine.build_function_image(function)
+            elif rt == "gvisor":
+                if not getattr(function, "gvisor_image", None) and not getattr(function, "container_image", None):
+                    function.gvisor_image = self.manager.gvisor_engine.build_function_image(function)
+
+            samples: List[Dict[str, Any]] = []
+            for idx in range(iterations):
+                res = self.manager.execute(function, event_data, runtime_override=rt)
+                samples.append(
+                    {
+                        "iteration": idx + 1,
+                        "total_ms": res.total_time_ms,
+                        "init_ms": res.init_time_ms,
+                        "exec_ms": res.exec_duration_ms,
+                        "is_cold_start": res.is_cold_start,
+                    }
+                )
+
+            totals = [s["total_ms"] for s in samples]
+            sorted_totals = sorted(totals)
+            cold_samples = [s["total_ms"] for s in samples if s["is_cold_start"]]
+            warm_samples = [s["total_ms"] for s in samples if not s["is_cold_start"]]
+
+            runtime_results[rt] = {
+                "runtime": rt,
+                "iterations": iterations,
+                "samples": samples,
+                "times_ms": totals,
+                "min_ms": round(min(totals), 3),
+                "max_ms": round(max(totals), 3),
+                "mean_ms": round(statistics.mean(totals), 3),
+                "p50_ms": _percentile(sorted_totals, 50),
+                "p95_ms": _percentile(sorted_totals, 95),
+                "stddev_ms": round(statistics.stdev(totals), 3) if len(totals) > 1 else 0.0,
+                "cold_start_ms": round(statistics.mean(cold_samples), 3) if cold_samples else None,
+                "warm_avg_ms": round(statistics.mean(warm_samples), 3) if warm_samples else None,
+            }
+
+        baseline_rt = "process" if "process" in runtime_results else next(iter(runtime_results))
+        baseline_mean = runtime_results[baseline_rt]["mean_ms"] or 1.0
+        overhead_vs_baseline = {
+            rt: round(((data["mean_ms"] / baseline_mean) - 1.0) * 100.0, 2)
+            for rt, data in runtime_results.items()
+        }
+
+        return {
             "function_id": function.id,
             "function_name": function.name,
+            "language": function.language,
             "iterations": iterations,
-            "docker": {
-                "times": docker_times,
-                "average": docker_avg,
-                "stddev": docker_std
-            },
-            "gvisor": {
-                "times": gvisor_times,
-                "average": gvisor_avg,
-                "stddev": gvisor_std
-            },
-            "comparison": {
-                "gvisor_overhead": (gvisor_avg / docker_avg - 1) * 100 if docker_avg > 0 else 0
-            }
+            "runtimes": runtime_results,
+            "baseline_runtime": baseline_rt,
+            "overhead_vs_baseline_pct": overhead_vs_baseline,
         }
-        
-        # Save results to file
-        results_file = self.results_dir / f"benchmark_{function.id}_{int(time.time())}.json"
-        with open(results_file, "w") as f:
-            json.dump(results, f, indent=2)
-        
-        # Generate and save charts
-        self._generate_charts(results, function.id)
-        
-        return results
-    
-    def _generate_charts(self, results, function_id):
-        """
-        Generate charts comparing the performance
-        """
-        # Bar chart
-        labels = ['Docker', 'gVisor']
-        averages = [results["docker"]["average"], results["gvisor"]["average"]]
-        std_devs = [results["docker"]["stddev"], results["gvisor"]["stddev"]]
-        
-        fig, ax = plt.subplots(figsize=(10, 6))
-        x = np.arange(len(labels))
-        width = 0.35
-        
-        rects = ax.bar(x, averages, width, yerr=std_devs, alpha=0.7, capsize=10, 
-                     color=['#3498db', '#e74c3c'], label='Execution Time')
-        
-        ax.set_ylabel('Execution Time (ms)')
-        ax.set_title(f'Performance Comparison - Function {function_id}')
-        ax.set_xticks(x)
-        ax.set_xticklabels(labels)
-        ax.legend()
-        
-        # Add labels on top of bars
-        for rect in rects:
-            height = rect.get_height()
-            ax.annotate(f'{height:.2f}ms',
-                        xy=(rect.get_x() + rect.get_width() / 2, height),
-                        xytext=(0, 3),  # 3 points vertical offset
-                        textcoords="offset points",
-                        ha='center', va='bottom')
-        
-        # Add overhead percentage
-        overhead = results["comparison"]["gvisor_overhead"]
-        ax.annotate(f'{overhead:.1f}% overhead',
-                    xy=(1, averages[1]),
-                    xytext=(0, -30),
-                    textcoords="offset points",
-                    ha='center', va='bottom',
-                    color='#e74c3c')
-        
-        # Save chart
-        chart_file = self.results_dir / f"benchmark_chart_{function_id}_{int(time.time())}.png"
-        plt.tight_layout()
-        plt.savefig(chart_file)
-        plt.close()
-
-if __name__ == "__main__":
-    # This script can be run independently to test performance
-    from sqlalchemy.orm import Session
-    from backend.db.database import get_db
-    from backend.models.function import Function
-    
-    # Get database session
-    db = next(get_db())
-    
-    # Get the first active function
-    function = db.query(Function).filter(Function.is_active == True).first()
-    
-    if function:
-        # Run benchmark
-        comparison = PerformanceComparison()
-        results = comparison.run_benchmark(function, {"test": "data"})
-        
-        # Print results
-        print("\nBenchmark Results:")
-        print(f"Docker average: {results['docker']['average']:.2f}ms")
-        print(f"gVisor average: {results['gvisor']['average']:.2f}ms")
-        print(f"gVisor overhead: {results['comparison']['gvisor_overhead']:.1f}%")
-    else:
-        print("No active functions found. Please create and deploy a function first.")

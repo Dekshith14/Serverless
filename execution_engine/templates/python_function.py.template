@@ -1,21 +1,41 @@
+import asyncio
+import base64
+import inspect
 import json
+import os
 import sys
+import traceback
 
-# Function code
+RESULT_MARKER = "__FAAS_RESULT__:"
+
+# User function code
 {{FUNCTION_CODE}}
 
+
+def _load_event():
+    b64 = os.environ.get("EVENT_DATA_B64")
+    if b64:
+        raw = base64.b64decode(b64).decode("utf-8")
+        return json.loads(raw) if raw else {}
+    raw = sys.stdin.read().strip()
+    return json.loads(raw) if raw else {}
+
+
 def handler(event):
-    """
-    Function handler that will be called by the execution engine
-    """
-    return main(event)
+    if "main" not in globals():
+        raise NameError("Function must define a `main(event)` entrypoint")
+    fn = globals()["main"]
+    if inspect.iscoroutinefunction(fn):
+        return asyncio.run(fn(event))
+    return fn(event)
+
 
 if __name__ == "__main__":
-    # Read event data from stdin
-    event_data = json.loads(sys.stdin.read())
-    
-    # Call the handler and get the result
-    result = handler(event_data)
-    
-    # Output the result as JSON
-    print(json.dumps(result))
+    try:
+        event_data = _load_event()
+        result = handler(event_data)
+        sys.stdout.flush()
+        print(f"\n{RESULT_MARKER}{json.dumps(result, default=str)}")
+    except Exception as exc:
+        traceback.print_exc(file=sys.stderr)
+        sys.exit(1)

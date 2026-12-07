@@ -1,22 +1,12 @@
-FROM python:3.9-slim
-
+FROM node:20-alpine AS builder
 WORKDIR /app
+COPY frontend/package*.json ./
+RUN npm ci
+COPY frontend/ ./
+RUN npm run build
 
-# Copy requirements
-COPY ../requirements.txt .
-
-# Install Python dependencies
-RUN pip install --no-cache-dir -r requirements.txt streamlit
-
-# Copy application code
-COPY . /app/frontend/
-
-# Set environment variables
-ENV PYTHONPATH=/app \
-    PYTHONUNBUFFERED=1
-
-# Expose port
+FROM nginx:1.27-alpine
+COPY frontend/nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=builder /app/dist /usr/share/nginx/html
 EXPOSE 8080
-
-# Run the application
-CMD ["streamlit", "run", "frontend/app.py", "--server.port=8080", "--server.address=0.0.0.0"]
+CMD ["nginx", "-g", "daemon off;"]

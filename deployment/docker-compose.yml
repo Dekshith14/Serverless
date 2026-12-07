@@ -1,55 +1,55 @@
-version: '3.8'
-
 services:
-  # Backend API service
+  postgres:
+    image: postgres:16-alpine
+    container_name: serverless-postgres
+    environment:
+      POSTGRES_USER: serverless
+      POSTGRES_PASSWORD: serverless_dev_password
+      POSTGRES_DB: serverless
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U serverless"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - serverless-network
+
   backend:
     build:
       context: ..
       dockerfile: backend/Dockerfile
     container_name: serverless-backend
     volumes:
-      - ../backend:/app/backend
-      - ../execution_engine:/app/execution_engine
-      - /var/run/docker.sock:/var/run/docker.sock  # Give access to Docker socket
+      - /var/run/docker.sock:/var/run/docker.sock
     ports:
       - "8000:8000"
     environment:
-      - PYTHONPATH=/app
-      - SQLALCHEMY_DATABASE_URL=sqlite:///./serverless.db
-      - MAX_WORKERS=4
+      PYTHONPATH: /app
+      DATABASE_URL: postgresql://serverless:serverless_dev_password@postgres:5432/serverless
+    depends_on:
+      postgres:
+        condition: service_healthy
     restart: unless-stopped
     networks:
       - serverless-network
-    depends_on:
-      - db
 
-  # Frontend service
   frontend:
     build:
       context: ..
       dockerfile: frontend/Dockerfile
     container_name: serverless-frontend
-    volumes:
-      - ../frontend:/app/frontend
     ports:
       - "8080:8080"
-    environment:
-      - API_URL=http://backend:8000
+    depends_on:
+      - backend
     restart: unless-stopped
     networks:
       - serverless-network
-    depends_on:
-      - backend
 
-  # Database service (SQLite for simplicity, can be changed to PostgreSQL if needed)
-  db:
-    image: alpine:latest
-    container_name: serverless-db
-    volumes:
-      - ../backend/db:/data
-    command: /bin/sh -c "touch /data/serverless.db && tail -f /dev/null"
-    networks:
-      - serverless-network
+volumes:
+  postgres_data:
 
 networks:
   serverless-network:

@@ -1,15 +1,12 @@
-FROM python:3.9-slim
+FROM python:3.10-slim
 
 WORKDIR /app
 
-# Copy function code
-COPY function.py /app/
+RUN useradd --create-home --uid 10001 appuser
+COPY function.py /app/function.py
+RUN chown -R appuser:appuser /app
 
-# Install dependencies
-RUN pip install --no-cache-dir requests
-
-# Set environment variables
+USER appuser
 ENV PYTHONUNBUFFERED=1
 
-# Run function with timeout
-CMD ["python", "function.py"]
+CMD ["python", "/app/function.py"]

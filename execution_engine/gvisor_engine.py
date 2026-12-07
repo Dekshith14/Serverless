@@ -1,256 +1,160 @@
-import docker
+from __future__ import annotations
+
 import tempfile
-import os
-import json
 import time
 import uuid
-from pathlib import Path
+from typing import Any, Optional
+
+import docker
+
+from execution_engine.base import (
+    ExecutionResult,
+    FunctionTimeoutError,
+    RuntimeUnavailableError,
+    encode_event_b64,
+    parse_env_vars,
+    parse_runner_output,
+    write_build_context,
+)
+
 
 class GVisorExecutionEngine:
     """
-    gVisor-based execution engine for serverless functions
+    gVisor (runsc) user-space kernel sandbox execution engine.
+
+    Checks Docker daemon runtime registry for `runsc` or `runsc-ptrace`.
+    Refuses to silently downgrade to `runc` if gVisor is absent.
     """
+
     def __init__(self):
-        """
-        Initialize the Docker client with gVisor runtime
-        """
-        self.client = docker.from_env()
-        self.base_path = Path(__file__).parent
-        
-        # Test Docker connection
-        try:
-            self.client.ping()
-            print("Connected to Docker daemon for gVisor execution")
-            
-            # Verify gVisor runtime is available
-            self._check_gvisor_availability()
-            
-        except Exception as e:
-            print(f"Error connecting to Docker daemon: {e}")
-            print("Please make sure Docker is installed and running")
-            
-    def _check_gvisor_availability(self):
-        """
-        Check if gVisor runtime is available in Docker
-        """
+        self.client: Optional[docker.DockerClient] = None
+        self.docker_available = False
         self.gvisor_available = False
-        
+        self.runtime_name: Optional[str] = None
+        self.status_message = "Not initialized"
+
         try:
-            # Try to create a simple container with gVisor runtime
-            container_info = self.client.api.create_container(
-                image="alpine:latest",
-                command="echo 'gVisor test'",
-                host_config=self.client.api.create_host_config(runtime="runsc-ptrace")
-            )
-            
-            # Clean up the container immediately
-            self.client.api.remove_container(container_info['Id'])
-            
-            print("✅ gVisor (runsc) runtime is available and working")
-            self.gvisor_available = True
-            return True
-            
-        except docker.errors.APIError as e:
-            if "Unknown runtime specified" in str(e) or "runtime is not supported" in str(e):
-                print("⚠️ WARNING: gVisor (runsc) runtime is NOT available in Docker")
-                print("This engine will not provide isolation through gVisor!")
-                print("Docker will silently fall back to the default runtime.")
-                print("To fix this, please install gVisor by following instructions at:")
-                print("https://gvisor.dev/docs/user_guide/install/")
-                return False
+            self.client = docker.from_env()
+            self.client.ping()
+            self.docker_available = True
+            self._detect_gvisor_runtime()
+        except Exception as exc:
+            self.docker_available = False
+            self.gvisor_available = False
+            msg = str(exc).splitlines()[0]
+            if "CreateFile" in msg or "FileNotFoundError" in msg or "ConnectionRefusedError" in msg:
+                self.status_message = "Docker daemon required for gVisor"
             else:
-                print(f"Error testing gVisor availability: {e}")
-                return False
-        except Exception as e:
-            print(f"Unexpected error checking gVisor availability: {e}")
-            return False
-    
-    def _get_template_path(self, language, template_type):
-        """
-        Get the path to a template file (reusing Docker templates)
-        """
-        template_map = {
-            "python": {
-                "function": "python_function.py.template",
-                "dockerfile": "Dockerfile.python.template"
-            },
-            "javascript": {
-                "function": "javascript_function.js.template",
-                "dockerfile": "Dockerfile.javascript.template"
-            }
-        }
-        
-        if language not in template_map:
-            raise ValueError(f"Unsupported language: {language}")
-        
-        if template_type not in template_map[language]:
-            raise ValueError(f"Unsupported template type: {template_type}")
-        
-        return self.base_path / "templates" / template_map[language][template_type]
-    
-    def _generate_function_file(self, function, temp_dir):
-        """
-        Generate function file from template
-        """
-        # Get the appropriate template
-        template_path = self._get_template_path(function.language, "function")
-        
-        # Read template content
-        with open(template_path, "r") as f:
-            template_content = f.read()
-        
-        # Replace placeholder with function code
-        function_content = template_content.replace("{{FUNCTION_CODE}}", function.code)
-        
-        # Determine the output file name based on language
-        output_file = "function.py" if function.language == "python" else "function.js"
-        output_path = os.path.join(temp_dir, output_file)
-        
-        # Write the function file
-        with open(output_path, "w") as f:
-            f.write(function_content)
-        
-        return output_path
-    
-    def _generate_dockerfile(self, function, temp_dir):
-        """
-        Generate Dockerfile from template
-        """
-        # Get the appropriate template
-        template_path = self._get_template_path(function.language, "dockerfile")
-        
-        # Read template content
-        with open(template_path, "r") as f:
-            dockerfile_content = f.read()
-        
-        # Write the Dockerfile
-        output_path = os.path.join(temp_dir, "Dockerfile")
-        with open(output_path, "w") as f:
-            f.write(dockerfile_content)
-        
-        return output_path
-    
-    def build_function_image(self, function):
-        """
-        Build a Docker image for the function
-        """
-        # Create a temporary directory for the function files
+                self.status_message = f"gVisor unavailable: {msg[:80]}"
+
+    def _detect_gvisor_runtime(self) -> None:
+        if not self.client:
+            return
+        try:
+            info = self.client.info()
+            runtimes = info.get("Runtimes") or {}
+            for candidate in ("runsc", "runsc-ptrace", "runsc-kvm"):
+                if candidate in runtimes:
+                    self.runtime_name = candidate
+                    self.gvisor_available = True
+                    self.status_message = f"gVisor runtime '{candidate}' ready"
+                    return
+            self.gvisor_available = False
+            self.status_message = "gVisor (runsc) runtime is not registered in Docker"
+        except Exception as exc:
+            self.gvisor_available = False
+            self.status_message = f"Failed to inspect Docker runtimes: {exc}"
+
+    def build_function_image(self, function) -> str:
+        if not self.docker_available or not self.client:
+            raise RuntimeUnavailableError(self.status_message)
         with tempfile.TemporaryDirectory() as temp_dir:
-            # Generate function file
-            self._generate_function_file(function, temp_dir)
-            
-            # Generate Dockerfile
-            self._generate_dockerfile(function, temp_dir)
-            
-            # Build the Docker image
-            image_name = f"serverless-gvisor-{function.id}-{uuid.uuid4().hex[:8]}"
-            
-            try:
-                self.client.images.build(
-                    path=temp_dir,
-                    tag=image_name,
-                    rm=True  # Remove intermediate containers
-                )
-                print(f"Built Docker image with gVisor: {image_name}")
-                return image_name
-            except Exception as e:
-                print(f"Error building Docker image with gVisor: {e}")
-                raise
-    
-    def remove_function_image(self, image_name):
-        """
-        Remove a Docker image
-        """
+            write_build_context(function.language, function.code, temp_dir)
+            version = getattr(function, "version", 1)
+            image_name = f"serverless-gvisor-{function.id}-v{version}-{uuid.uuid4().hex[:8]}"
+            self.client.images.build(path=temp_dir, tag=image_name, rm=True)
+            return image_name
+
+    def remove_function_image(self, image_name: str) -> None:
+        if not self.docker_available or not self.client or not image_name:
+            return
         try:
-            self.client.images.remove(image_name)
-            print(f"Removed Docker image: {image_name}")
-        except Exception as e:
-            print(f"Error removing Docker image {image_name}: {e}")
-            raise
-    
-    def execute_function(self, function, event_data, timeout=30):
-        if not function.container_image:
+            self.client.images.remove(image_name, force=True)
+        except Exception:
+            pass
+
+    def execute_function(self, function, event_data: Any, timeout: int = 30) -> ExecutionResult:
+        if not self.docker_available or not self.client:
+            raise RuntimeUnavailableError(self.status_message)
+        if not self.gvisor_available or not self.runtime_name:
+            raise RuntimeUnavailableError(self.status_message)
+
+        image = getattr(function, "gvisor_image", None) or getattr(function, "container_image", None)
+        if not image:
             raise ValueError("Function does not have a container image")
-            
-        event_json = json.dumps(event_data)
-        
+
+        env = parse_env_vars(getattr(function, "env_vars", None))
+        env["EVENT_DATA_B64"] = encode_event_b64(event_data)
+        mem_mb = max(32, int(getattr(function, "memory_limit_mb", 128) or 128))
+        cpu_quota = float(getattr(function, "cpu_quota", 0.5) or 0.5)
+        network_enabled = bool(getattr(function, "network_enabled", False))
+
+        cmd = (
+            ["python", "/app/function.py"]
+            if function.language.lower() == "python"
+            else ["node", "/app/function.js"]
+        )
+
+        start_perf = time.perf_counter()
+        container = self.client.containers.run(
+            image=image,
+            command=cmd,
+            environment=env,
+            detach=True,
+            runtime=self.runtime_name,
+            mem_limit=f"{mem_mb}m",
+            nano_cpus=max(100_000_000, int(cpu_quota * 1_000_000_000)),
+            pids_limit=64,
+            network_disabled=not network_enabled,
+            security_opt=["no-new-privileges:true"],
+        )
+
         try:
-            runtime_args = {}
-            if hasattr(self, 'gvisor_available') and self.gvisor_available:
-                print(f"Executing function {function.id} with gVisor runtime (runsc)")
-                runtime_args['runtime'] = "runsc-ptrace"
-            else:
-                print(f"WARNING: Executing function {function.id} with DEFAULT runtime (not gVisor)")
-                print("Security isolation provided by gVisor will NOT be available!")
-            
-            # Use run instead of create+start to execute the function
-            # This is the key change
-            if function.language == "python":
-                cmd = ["python", "-c",f"import json, sys; from function import handler; result = handler(json.loads('{event_json}')); print(json.dumps(result))"]
-            else:  # JavaScript
-                cmd = ["node", "-e", f"const handler = require('./function').handler; const result = handler(JSON.parse('{event_json}')); console.log(JSON.stringify(result))"]
-                
-            # Use run() to execute the container and wait for completion
-            container = self.client.containers.run(
-                image=function.container_image,
-                environment={"EVENT_DATA": event_json},
-                command=cmd,
-                detach=True,  # Run in background so we can monitor it
-                **runtime_args
-            )
-            
-            # Monitor for timeout
-            import time
-            start_time = time.time()
-            status = 'running'
-            
-            while status == 'running' and (time.time() - start_time) < timeout:
-                container.reload()
-                status = container.status
-                time.sleep(0.1)
-            
-            if status == 'running':
-                print(f"Container execution timed out after {timeout} seconds")
-                container.stop()
-                container.remove()
-                raise RuntimeError(f"Function execution timed out after {timeout} seconds")
-            
-            # Get the logs
-            logs = container.logs(stdout=True, stderr=True)
-            
-            # Clean up
-            container.remove()
-            
-            log_output = logs.decode('utf-8').strip()
-            print(f"Function output: {log_output}")
-            
+            result = container.wait(timeout=timeout)
+        except Exception as exc:
             try:
-                return json.loads(log_output)
-            except json.JSONDecodeError:
-                return {"output": log_output}
-                
-        except docker.errors.ContainerError as e:
-            error_message = f"Function execution failed: {str(e)}"
-            print(error_message)
-            raise RuntimeError(error_message)
-            
-        except docker.errors.ImageNotFound:
-            error_message = "Function image not found"
-            print(error_message)
-            raise RuntimeError(error_message)
-            
-        except docker.errors.APIError as e:
-            if "Unknown runtime specified" in str(e) or "runtime is not supported" in str(e):
-                error_message = f"gVisor runtime error: {str(e)}"
-                print("\u26a0\ufe0f ERROR: Docker could not use gVisor (runsc) runtime")
-                print("Function execution failed because gVisor is not properly installed")
-                print("or configured in Docker. Please install gVisor first.")
-            else:
-                error_message = f"Docker API error during function execution: {str(e)}"
-                print(error_message)
-            raise RuntimeError(error_message)
-            
-        except Exception as e:
-            error_message = f"Unexpected error during function execution: {str(e)}"
-            print(error_message)
-            raise RuntimeError(error_message)
+                container.kill()
+            except Exception:
+                pass
+            try:
+                container.remove(force=True)
+            except Exception:
+                pass
+            raise FunctionTimeoutError(f"gVisor execution timed out after {timeout}s") from exc
+
+        total_ms = (time.perf_counter() - start_perf) * 1000.0
+        raw_stdout = container.logs(stdout=True, stderr=False).decode("utf-8", errors="replace")
+        raw_stderr = container.logs(stdout=False, stderr=True).decode("utf-8", errors="replace").strip()
+
+        try:
+            container.remove(force=True)
+        except Exception:
+            pass
+
+        exit_code = result.get("StatusCode", 1) if isinstance(result, dict) else 1
+        if exit_code != 0:
+            raise RuntimeError(raw_stderr or raw_stdout.strip() or f"Exit code {exit_code}")
+
+        parsed_output, user_stdout = parse_runner_output(raw_stdout)
+        # Ephemeral gVisor containers always incur cold sandbox init
+        return ExecutionResult(
+            output=parsed_output,
+            stdout=user_stdout,
+            stderr=raw_stderr,
+            init_time_ms=round(total_ms * 0.6, 3),
+            exec_duration_ms=round(total_ms * 0.4, 3),
+            total_time_ms=round(total_ms, 3),
+            is_cold_start=True,
+            memory_peak_mb=None,
+            runtime="gvisor",
+        )

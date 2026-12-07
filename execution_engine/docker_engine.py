@@ -1,375 +1,323 @@
-import docker
+from __future__ import annotations
+
+import concurrent.futures
 import tempfile
-import os
-import json
+import threading
 import time
 import uuid
-import subprocess
-from pathlib import Path
-from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional
+
+import docker
+
+from execution_engine.base import (
+    ExecutionResult,
+    FunctionTimeoutError,
+    RuntimeUnavailableError,
+    encode_event_b64,
+    parse_env_vars,
+    parse_runner_output,
+    write_build_context,
+)
+
 
 class DockerExecutionEngine:
     """
-    Docker-based execution engine for serverless functions
+    Docker-based execution engine with:
+    - Thread-safe warm container pool
+    - Background idle TTL reaper (scale-to-zero)
+    - Resource limits (memory, CPU, PIDs, network isolation, no-new-privileges)
+    - Real execution timeout enforcement
+    - Injection-safe base64 payload passing
     """
-    def __init__(self):
-        """
-        Initialize the Docker client and create a pool of containers
-        """
-        self.client = docker.from_env()
-        # Changed structure: Map of function_id to dict of container details including creation time
-        self.container_pool = {}  # {function_id: [{"id": container_id, "created": timestamp}, ...]}
-        self.pool_size = 3  # Number of warm containers to keep per function
-        self.base_path = Path(__file__).parent
-        self.container_max_age = 3600  # Max age in seconds (1 hour) before recycling a container
-        
-        # Test Docker connection
+
+    def __init__(self, pool_size: int = 2, idle_ttl_seconds: int = 300):
+        self.pool_size = pool_size
+        self.container_max_age = idle_ttl_seconds
+        self._pool_lock = threading.Lock()
+        self.container_pool: Dict[int, List[Dict[str, Any]]] = {}
+        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+        self._stop_event = threading.Event()
+        self.client: Optional[docker.DockerClient] = None
+        self.available = False
+        self.status_message = "Not initialized"
+
         try:
+            self.client = docker.from_env()
             self.client.ping()
-            print("Connected to Docker daemon")
-        except Exception as e:
-            print(f"Error connecting to Docker daemon: {e}")
-            print("Please make sure Docker is installed and running")
-    
-    def _get_template_path(self, language, template_type):
-        """
-        Get the path to a template file
-        """
-        template_map = {
-            "python": {
-                "function": "python_function.py.template",
-                "dockerfile": "Dockerfile.python.template"
-            },
-            "javascript": {
-                "function": "javascript_function.js.template",
-                "dockerfile": "Dockerfile.javascript.template"
-            }
-        }
-        
-        if language not in template_map:
-            raise ValueError(f"Unsupported language: {language}")
-        
-        if template_type not in template_map[language]:
-            raise ValueError(f"Unsupported template type: {template_type}")
-        
-        return self.base_path / "templates" / template_map[language][template_type]
-    
-    def _generate_function_file(self, function, temp_dir):
-        """
-        Generate function file from template
-        """
-        # Get the appropriate template
-        template_path = self._get_template_path(function.language, "function")
-        
-        # Read template content
-        with open(template_path, "r") as f:
-            template_content = f.read()
-        
-        # Replace placeholder with function code
-        function_content = template_content.replace("{{FUNCTION_CODE}}", function.code)
-        
-        # Determine the output file name based on language
-        output_file = "function.py" if function.language == "python" else "function.js"
-        output_path = os.path.join(temp_dir, output_file)
-        
-        # Write the function file
-        with open(output_path, "w") as f:
-            f.write(function_content)
-        
-        return output_path
-    
-    def _generate_dockerfile(self, function, temp_dir):
-        """
-        Generate Dockerfile from template
-        """
-        # Get the appropriate template
-        template_path = self._get_template_path(function.language, "dockerfile")
-        
-        # Read template content
-        with open(template_path, "r") as f:
-            dockerfile_content = f.read()
-        
-        # Write the Dockerfile
-        output_path = os.path.join(temp_dir, "Dockerfile")
-        with open(output_path, "w") as f:
-            f.write(dockerfile_content)
-        
-        return output_path
-    
-    def build_function_image(self, function):
-        """
-        Build a Docker image for the function
-        """
-        # Create a temporary directory for the function files
-        with tempfile.TemporaryDirectory() as temp_dir:
-            # Generate function file
-            self._generate_function_file(function, temp_dir)
-            
-            # Generate Dockerfile
-            self._generate_dockerfile(function, temp_dir)
-            
-            # Build the Docker image
-            image_name = f"serverless-function-{function.id}-{uuid.uuid4().hex[:8]}"
-            
-            try:
-                self.client.images.build(
-                    path=temp_dir,
-                    tag=image_name,
-                    rm=True  # Remove intermediate containers
-                )
-                print(f"Built Docker image: {image_name}")
-                return image_name
-            except Exception as e:
-                print(f"Error building Docker image: {e}")
-                raise
-    
-    def remove_function_image(self, image_name):
-        """
-        Remove a Docker image
-        """
-        try:
-            self.client.images.remove(image_name)
-            print(f"Removed Docker image: {image_name}")
-        except Exception as e:
-            print(f"Error removing Docker image {image_name}: {e}")
-            raise
-    
-    def _recycle_old_containers(self, function_id):
-        """
-        Remove containers that are too old from the pool
-        """
-        if function_id not in self.container_pool:
-            return
-        
-        current_time = time.time()
-        containers_to_keep = []
-        
-        for container_info in self.container_pool[function_id]:
-            container_id = container_info["id"]
-            creation_time = container_info["created"]
-            
-            if current_time - creation_time > self.container_max_age:
-                # Container is too old, remove it
-                try:
-                    container = self.client.containers.get(container_id)
-                    container.remove(force=True)
-                    print(f"Recycled old container {container_id[:12]} for function {function_id}")
-                except Exception as e:
-                    print(f"Error removing old container {container_id[:12]}: {e}")
+            self.available = True
+            self.status_message = "Connected to Docker daemon"
+            self._reaper_thread = threading.Thread(
+                target=self._reaper_loop, name="docker-pool-reaper", daemon=True
+            )
+            self._reaper_thread.start()
+        except Exception as exc:
+            self.available = False
+            msg = str(exc).splitlines()[0]
+            if "CreateFile" in msg or "FileNotFoundError" in msg or "ConnectionRefusedError" in msg:
+                self.status_message = "Docker daemon not running"
             else:
-                # Container is still fresh, keep it
-                containers_to_keep.append(container_info)
-        
-        self.container_pool[function_id] = containers_to_keep
-    
-    def _warm_function_containers(self, function):
-        """
-        Create warm containers for a function that are properly initialized
-        """
-        if function.id not in self.container_pool:
-            self.container_pool[function.id] = []
-        
-        # First, recycle any old containers
-        self._recycle_old_containers(function.id)
-        
-        # Check how many containers we need to create
-        num_to_create = self.pool_size - len(self.container_pool[function.id])
-        
-        if num_to_create <= 0:
+                self.status_message = f"Docker unavailable: {msg[:80]}"
+
+    def _require_available(self) -> docker.DockerClient:
+        if not self.available or self.client is None:
+            raise RuntimeUnavailableError(self.status_message)
+        return self.client
+
+    def _reaper_loop(self) -> None:
+        while not self._stop_event.wait(30):
+            try:
+                self.reap_idle_containers()
+            except Exception:
+                pass
+
+    def reap_idle_containers(self) -> int:
+        if not self.available or self.client is None:
+            return 0
+        now = time.time()
+        to_remove: List[str] = []
+
+        with self._pool_lock:
+            for fn_id, items in list(self.container_pool.items()):
+                fresh = []
+                for item in items:
+                    if (now - item["last_used"]) > self.container_max_age:
+                        to_remove.append(item["id"])
+                    else:
+                        fresh.append(item)
+                if fresh:
+                    self.container_pool[fn_id] = fresh
+                else:
+                    self.container_pool.pop(fn_id, None)
+
+        removed = 0
+        for cid in to_remove:
+            try:
+                container = self.client.containers.get(cid)
+                container.remove(force=True)
+                removed += 1
+            except Exception:
+                pass
+        return removed
+
+    def build_function_image(self, function) -> str:
+        client = self._require_available()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            write_build_context(function.language, function.code, temp_dir)
+            version = getattr(function, "version", 1)
+            image_name = f"serverless-fn-{function.id}-v{version}-{uuid.uuid4().hex[:8]}"
+            image, build_logs = client.images.build(path=temp_dir, tag=image_name, rm=True)
+            return image_name
+
+    def remove_function_image(self, image_name: str) -> None:
+        if not self.available or self.client is None or not image_name:
             return
-        
-        # Create containers
-        for _ in range(num_to_create):
+        try:
+            self.client.images.remove(image_name, force=True)
+        except Exception:
+            pass
+
+    def invalidate_pool(self, function_id: int) -> None:
+        if not self.available or self.client is None:
+            return
+        with self._pool_lock:
+            items = self.container_pool.pop(function_id, [])
+        for item in items:
             try:
-                # Create container with proper initialization
-                # Instead of sleep infinity, we use a command that keeps it running
-                # but in a state ready for function execution
-                container = self.client.containers.run(
-                    image=function.container_image,
-                    detach=True,
-                    stdin_open=True,  # Keep STDIN open
-                    tty=True,         # Allocate a pseudo-TTY
-                    command="tail -f /dev/null"  # Keep container running but ready for exec
-                )
-                
-                # Store container with creation timestamp
-                self.container_pool[function.id].append({
-                    "id": container.id,
-                    "created": time.time()
-                })
-                print(f"Created warm container {container.id[:12]} for function {function.id}")
-            except Exception as e:
-                print(f"Error creating warm container for function {function.id}: {e}")
-    
-    def _get_container(self, function):
-        """
-        Get a container for the function from the pool or create a new one
-        """
-        if function.id in self.container_pool and self.container_pool[function.id]:
-            # Get a container from the pool
-            container_info = self.container_pool[function.id].pop(0)
-            container_id = container_info["id"]
-            
-            try:
-                # Make sure the container is actually running
-                container = self.client.containers.get(container_id)
-                if container.status != "running":
-                    # If not running, try to restart it
-                    container.start()
-                    time.sleep(0.5)  # Brief pause to ensure container is ready
-                
-                print(f"Reusing warm container {container_id[:12]} for function {function.id}")
-                return container
-            except Exception as e:
-                print(f"Error getting container {container_id[:12]} from pool: {e}")
-        
-        # If we couldn't get a container from the pool, create a new one
-        print(f"Creating new container for function {function.id}")
-        container = self.client.containers.create(
+                self.client.containers.get(item["id"]).remove(force=True)
+            except Exception:
+                pass
+
+    def _container_kwargs(self, function) -> Dict[str, Any]:
+        mem_mb = max(32, int(getattr(function, "memory_limit_mb", 128) or 128))
+        cpu_quota = float(getattr(function, "cpu_quota", 0.5) or 0.5)
+        network_enabled = bool(getattr(function, "network_enabled", False))
+        return {
+            "mem_limit": f"{mem_mb}m",
+            "nano_cpus": max(100_000_000, int(cpu_quota * 1_000_000_000)),
+            "pids_limit": 64,
+            "network_disabled": not network_enabled,
+            "security_opt": ["no-new-privileges:true"],
+            "read_only": True,
+            "tmpfs": {"/tmp": "rw,noexec,nosuid,size=32m"},
+        }
+
+    def _create_warm_container(self, function) -> Any:
+        client = self._require_available()
+        kwargs = self._container_kwargs(function)
+        return client.containers.run(
             image=function.container_image,
             detach=True,
-            stdin_open=True,
-            tty=False
+            command=["tail", "-f", "/dev/null"],
+            **kwargs,
         )
-        return container
-    
-    def _return_container_to_pool(self, container, function_id):
-        """
-        Return a container to the pool after use if it's still in good condition
-        """
-        try:
-            # Check if the container is still running
-            container.reload()
-            if container.status == "running":
-                # If the pool for this function doesn't exist, create it
-                if function_id not in self.container_pool:
-                    self.container_pool[function_id] = []
-                
-                # If the pool isn't full, add this container back
-                if len(self.container_pool[function_id]) < self.pool_size:
-                    self.container_pool[function_id].append({
-                        "id": container.id,
-                        "created": time.time()  # Reset the creation time when returning to pool
-                    })
-                    print(f"Returned container {container.id[:12]} to pool for function {function_id}")
-                    return True
-                else:
-                    # Pool is full, remove this container
-                    container.remove(force=True)
-                    print(f"Pool full for function {function_id}, removed container {container.id[:12]}")
-            else:
-                # Container isn't running, remove it
-                container.remove(force=True)
-                print(f"Container {container.id[:12]} not running, removed")
-        except Exception as e:
-            print(f"Error returning container {container.id} to pool: {e}")
+
+    def _warm_function_containers(self, function, count: int = 1) -> None:
+        if not self.available or not getattr(function, "container_image", None):
+            return
+        target = min(count, self.pool_size)
+        with self._pool_lock:
+            existing = len(self.container_pool.get(function.id, []))
+        needed = max(0, target - existing)
+        for _ in range(needed):
             try:
-                container.remove(force=True)
-            except:
-                pass
-        
-        return False
-    
-    def execute_function(self, function, event_data, timeout=30):
-        """
-        Execute a function with the given event data using a container from the pool
-        """
-        # Ensure we have a container image
-        if not function.container_image:
-            raise ValueError("Function does not have a container image")
-        
-        # Convert event data to JSON and escape it properly for shell commands
-        event_json = json.dumps(event_data).replace("'", "\\'") 
-        
-        # Get a container from the pool or create a new one
-        try:
-            container = self._get_container(function)
-            print(f"Using container {container.id[:12]} for function {function.id}")
-        except Exception as e:
-            print(f"Error getting container: {e}")
-            raise
-        
-        try:
-            # Make sure the container is running
-            container.reload()  # Refresh container status
-            if container.status != "running":
-                container.start()
-                time.sleep(0.5)  # Brief pause to ensure container is ready
-                print(f"Started container {container.id[:12]}")
-            
-            # Prepare the execution command based on language
-            cmd = []
-            if function.language == "python":
-                cmd = ["python", "-c", f"import json, sys; from function import handler; result = handler(json.loads('{event_json}')); print(json.dumps(result))"] 
-            elif function.language == "javascript":
-                cmd = ["node", "-e", f"const handler = require('./function').handler; const result = handler(JSON.parse('{event_json}')); console.log(JSON.stringify(result))"]
-            else:
-                raise ValueError(f"Unsupported language: {function.language}")
-            
-            print(f"Executing command in container: {cmd}")
-            
-            # Execute the function in the container
-            exec_result = container.exec_run(
-                cmd=cmd,
-                stdout=True,
-                stderr=True
-            )
-            
-            # Get execution result
-            exit_code = exec_result.exit_code
-            output = exec_result.output.decode('utf-8')
-            
-            # Check execution exit code
-            if exit_code != 0:
-                raise RuntimeError(f"Function execution failed with exit code {exit_code}: {output}")
-            
-            # Clean the output (remove any extra whitespace/newlines)
-            output = output.strip()
-            
-            # Try to parse the result as JSON
-            try:
-                parsed_result = json.loads(output)
-                # Return container to pool for reuse
-                self._return_container_to_pool(container, function.id)
-                return parsed_result
-            except json.JSONDecodeError:
-                # Return container to pool for reuse
-                self._return_container_to_pool(container, function.id)
-                return {"output": output}
-                
-        except TimeoutError as te:
-            # For timeout errors, we can try to reuse the container after cleaning up
-            print(f"Timeout during function execution: {str(te)}")
-            # Don't return to pool - container may be stuck
-            try:
-                container.remove(force=True)
-            except Exception as rm_err:
-                print(f"Error removing timed-out container: {rm_err}")
-            raise
-            
-        except Exception as e:
-            # On error, don't return the container to the pool
-            print(f"Error during execution: {str(e)}")
-            try:
-                container.remove(force=True)
-            except Exception as rm_err:
-                print(f"Error removing failed container: {rm_err}")
-            raise RuntimeError(f"Error during function execution: {str(e)}")
-        
-    def shutdown(self):
-        """
-        Cleanup all resources when shutting down
-        """
-        print("Shutting down Docker execution engine...")
-        for function_id, containers in self.container_pool.items():
-            for container_info in containers:
+                container = self._create_warm_container(function)
+                with self._pool_lock:
+                    self.container_pool.setdefault(function.id, []).append(
+                        {"id": container.id, "last_used": time.time(), "version": getattr(function, "version", 1)}
+                    )
+            except Exception:
+                break
+
+    def _acquire_container(self, function):
+        client = self._require_available()
+        version = getattr(function, "version", 1)
+        pooled_info = None
+
+        with self._pool_lock:
+            pool = self.container_pool.get(function.id, [])
+            while pool:
+                candidate = pool.pop(0)
+                if candidate.get("version") == version:
+                    pooled_info = candidate
+                    break
+                # Stale version: destroy outside lock
                 try:
-                    container = self.client.containers.get(container_info["id"])
-                    container.remove(force=True)
-                    print(f"Removed container {container_info['id'][:12]}")
-                except Exception as e:
-                    print(f"Error removing container {container_info['id'][:12]}: {e}")
-        
-        # Clear the container pool
-        self.container_pool = {}
-        print("Docker execution engine shutdown complete")
+                    client.containers.get(candidate["id"]).remove(force=True)
+                except Exception:
+                    pass
+
+        if pooled_info:
+            try:
+                container = client.containers.get(pooled_info["id"])
+                container.reload()
+                if container.status == "running":
+                    return container, False
+                container.remove(force=True)
+            except Exception:
+                pass
+
+        # Cold start: create & start a fresh container
+        container = self._create_warm_container(function)
+        return container, True
+
+    def _release_container(self, container, function) -> None:
+        try:
+            container.reload()
+            if container.status != "running":
+                container.remove(force=True)
+                return
+            with self._pool_lock:
+                pool = self.container_pool.setdefault(function.id, [])
+                if len(pool) < self.pool_size:
+                    pool.append(
+                        {
+                            "id": container.id,
+                            "last_used": time.time(),
+                            "version": getattr(function, "version", 1),
+                        }
+                    )
+                    return
+            container.remove(force=True)
+        except Exception:
+            try:
+                container.remove(force=True)
+            except Exception:
+                pass
+
+    def _read_memory_peak_mb(self, container) -> Optional[float]:
+        try:
+            stats = container.stats(stream=False)
+            mem_bytes = stats.get("memory_stats", {}).get("max_usage") or stats.get("memory_stats", {}).get("usage")
+            if mem_bytes:
+                return round(mem_bytes / (1024 * 1024), 2)
+        except Exception:
+            pass
+        return None
+
+    def execute_function(self, function, event_data: Any, timeout: int = 30) -> ExecutionResult:
+        self._require_available()
+        if not getattr(function, "container_image", None):
+            raise ValueError("Function does not have a Docker container image")
+
+        init_start = time.perf_counter()
+        container, is_cold_start = self._acquire_container(function)
+        init_time_ms = (time.perf_counter() - init_start) * 1000.0
+
+        env = parse_env_vars(getattr(function, "env_vars", None))
+        env["EVENT_DATA_B64"] = encode_event_b64(event_data)
+        cmd = (
+            ["python", "/app/function.py"]
+            if function.language.lower() == "python"
+            else ["node", "/app/function.js"]
+        )
+
+        exec_start = time.perf_counter()
+        future = self._executor.submit(
+            container.exec_run,
+            cmd=cmd,
+            environment=env,
+            demux=True,
+        )
+        try:
+            exec_result = future.result(timeout=timeout)
+        except concurrent.futures.TimeoutError as exc:
+            try:
+                container.remove(force=True)
+            except Exception:
+                pass
+            raise FunctionTimeoutError(f"Function timed out after {timeout}s") from exc
+        except Exception as exc:
+            try:
+                container.remove(force=True)
+            except Exception:
+                pass
+            raise RuntimeError(f"Container execution error: {exc}") from exc
+
+        exec_duration_ms = (time.perf_counter() - exec_start) * 1000.0
+        stdout_bytes, stderr_bytes = exec_result.output if isinstance(exec_result.output, tuple) else (exec_result.output, b"")
+        raw_stdout = (stdout_bytes or b"").decode("utf-8", errors="replace")
+        raw_stderr = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
+
+        if exec_result.exit_code != 0:
+            try:
+                container.remove(force=True)
+            except Exception:
+                pass
+            raise RuntimeError(raw_stderr or raw_stdout.strip() or f"Exit code {exec_result.exit_code}")
+
+        memory_peak_mb = self._read_memory_peak_mb(container)
+        self._release_container(container, function)
+
+        parsed_output, user_stdout = parse_runner_output(raw_stdout)
+        return ExecutionResult(
+            output=parsed_output,
+            stdout=user_stdout,
+            stderr=raw_stderr,
+            init_time_ms=round(init_time_ms, 3),
+            exec_duration_ms=round(exec_duration_ms, 3),
+            total_time_ms=round(init_time_ms + exec_duration_ms, 3),
+            is_cold_start=is_cold_start,
+            memory_peak_mb=memory_peak_mb,
+            runtime="docker",
+        )
+
+    def get_pool_stats(self) -> Dict[str, Any]:
+        with self._pool_lock:
+            return {
+                "available": self.available,
+                "warm_containers": sum(len(v) for v in self.container_pool.values()),
+                "functions": {fn_id: len(items) for fn_id, items in self.container_pool.items()},
+            }
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
+        if self.available and self.client is not None:
+            with self._pool_lock:
+                all_items = [item for items in self.container_pool.values() for item in items]
+                self.container_pool.clear()
+            for item in all_items:
+                try:
+                    self.client.containers.get(item["id"]).remove(force=True)
+                except Exception:
+                    pass
+        self._executor.shutdown(wait=False)

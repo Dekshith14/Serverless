@@ -1,0 +1,139 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root,
+html.dark {
+  --color-sidebar: 15 15 16;
+  --color-canvas: 20 20 21;
+  --color-card: 25 25 27;
+  --color-raised: 35 35 37;
+  --color-ink-primary: 237 237 237;
+  --color-ink-secondary: 161 161 166;
+  --color-ink-muted: 133 133 139;
+  --color-accent: 56 189 248;
+  --color-positive: 76 195 138;
+  --color-negative: 229 72 77;
+  --color-warning: 229 169 60;
+  --hairline: rgba(237, 237, 237, 0.08);
+  --hairline-hover: rgba(237, 237, 237, 0.16);
+  --btn-primary-bg: #ededed;
+  --btn-primary-bg-hover: #ffffff;
+  --btn-primary-text: #141415;
+  --btn-secondary-hover: #2a2a2d;
+}
+
+html.light {
+  --color-sidebar: 244 244 245;
+  --color-canvas: 250 250 250;
+  --color-card: 255 255 255;
+  --color-raised: 244 244 245;
+  --color-ink-primary: 23 23 23;
+  --color-ink-secondary: 82 82 82;
+  --color-ink-muted: 115 115 115;
+  --color-accent: 2 132 199;
+  --color-positive: 22 163 74;
+  --color-negative: 220 38 38;
+  --color-warning: 217 119 6;
+  --hairline: rgba(23, 23, 23, 0.08);
+  --hairline-hover: rgba(23, 23, 23, 0.16);
+  --btn-primary-bg: #171717;
+  --btn-primary-bg-hover: #262626;
+  --btn-primary-text: #ffffff;
+  --btn-secondary-hover: #e4e4e7;
+}
+
+@layer base {
+  html,
+  body {
+    font-family: "IBM Plex Sans", system-ui, sans-serif;
+    background-color: rgb(var(--color-canvas));
+    color: rgb(var(--color-ink-primary));
+  }
+
+  * {
+    border-color: var(--hairline);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.hairline {
+  border: 1px solid var(--hairline);
+}
+
+.hairline-t {
+  border-top: 1px solid var(--hairline);
+}
+
+.hairline-b {
+  border-bottom: 1px solid var(--hairline);
+}
+
+.hairline-r {
+  border-right: 1px solid var(--hairline);
+}
+
+.btn-primary {
+  background-color: var(--btn-primary-bg);
+  color: var(--btn-primary-text);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.btn-primary:hover:not(:disabled) {
+  background-color: var(--btn-primary-bg-hover);
+}
+
+.btn-primary:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.btn-secondary {
+  background-color: rgb(var(--color-raised));
+  color: rgb(var(--color-ink-primary));
+  border: 1px solid var(--hairline);
+  transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background-color: var(--btn-secondary-hover);
+  border-color: var(--hairline-hover);
+}
+
+.btn-secondary:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.input-surface {
+  background-color: rgb(var(--color-raised));
+  color: rgb(var(--color-ink-primary));
+  border: 1px solid var(--hairline);
+  transition: border-color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.input-surface:focus {
+  outline: none;
+  border-color: rgb(var(--color-accent) / 0.65);
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(133, 133, 139, 0.25);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(133, 133, 139, 0.45);
+}

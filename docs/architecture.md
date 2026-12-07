@@ -1,98 +1,21 @@
-# Serverless Function Execution Platform - System Architecture
+# System Architecture
 
-## Overview
+## Components
 
-The Serverless Function Execution Platform is designed to allow users to deploy and execute serverless functions using multiple virtualization technologies. The system consists of several components working together to provide function management, execution, and monitoring.
+### 1. Control Plane (`backend/`)
+- `backend/app.py`: FastAPI entrypoint with lifespan schema initialization, demo seeding on empty DB, `/invoke/{function_route}` dynamic HTTP router, `/system/runtimes` host capability detection, and static SPA serving when `frontend/dist` exists.
+- `backend/models/function.py`: SQLAlchemy models for `Function` (versioned configuration, resource quotas, runtime selection), `Execution` (cold/warm flag, init vs. exec timing, stdout/stderr, payload traces), and `BenchmarkRun` (persisted comparison reports).
+- `backend/routers/functions.py`: CRUD, versioning, container/workspace invalidation on update, threadpooled invocation, and benchmark execution.
+- `backend/routers/metrics.py`: Aggregated system metrics (real hourly buckets, P50/P95 latencies, cold-start rate), filterable execution audit log, and Prometheus exposition (`/metrics/prometheus`).
 
-## System Components
+### 2. Multi-Runtime Execution Engine (`execution_engine/`)
+- `execution_engine/base.py`: Shared template rendering, `EVENT_DATA_B64` encoding, and structured `__FAAS_RESULT__:` output parsing so user `print()`/`console.log()` statements are captured cleanly without corrupting JSON return payloads.
+- `execution_engine/process_engine.py`: Isolated local subprocess sandbox with sanitized environment variables, syntax pre-compilation, POSIX `rlimit` guards, wall-clock timeouts, and warm workspace TTL tracking.
+- `execution_engine/docker_engine.py`: Docker (`runc`) engine with a `threading.Lock`-protected warm container pool, background idle TTL reaper, `ThreadPoolExecutor` timeout enforcement, and cgroup/security flags (`mem_limit`, `nano_cpus`, `pids_limit`, `read_only`, `no-new-privileges`, `network_disabled`).
+- `execution_engine/gvisor_engine.py`: Verifies `runsc` / `runsc-ptrace` presence in Docker's runtime registry and executes functions in isolated user-space kernel sandboxes without silent fallback.
+- `execution_engine/manager.py`: Unified facade routing invocations and reporting live host capabilities.
+- `execution_engine/performance_comparison.py`: Runs multi-iteration benchmarks across available runtimes and computes cold-start, warm average, mean, P50, P95, and standard deviation.
 
-### 1. Backend API Server
-
-The backend API server is built with FastAPI and provides endpoints for:
-- Function management (create, read, update, delete)
-- Function execution
-- Metrics collection and retrieval
-
-#### Key Files:
-- `backend/app.py`: Main application entry point
-- `backend/models/function.py`: Database models for functions and executions
-- `backend/routers/functions.py`: API endpoints for function management
-- `backend/routers/metrics.py`: API endpoints for metrics retrieval
-
-#### Database Schema:
-- `functions`: Stores function metadata (name, route, language, code, timeout)
-- `executions`: Stores execution data (execution time, status, virtualization type)
-
-### 2. Execution Engine
-
-The execution engine is responsible for running functions in isolated environments using different virtualization technologies:
-
-- **Docker Execution Engine**: Executes functions in Docker containers
-- **gVisor Execution Engine**: Executes functions with additional security isolation using gVisor
-
-#### Key Files:
-- `execution_engine/docker_engine.py`: Docker-based execution engine
-- `execution_engine/gvisor_engine.py`: gVisor-based execution engine
-- `execution_engine/templates/`: Templates for function code and Dockerfiles
-- `execution_engine/performance_comparison.py`: Tool for comparing performance between virtualization technologies
-
-### 3. Frontend
-
-The frontend is built with Streamlit and provides a user interface for:
-- Function management
-- Function testing and execution
-- Metrics visualization
-
-#### Key Files:
-- `frontend/app.py`: Main application entry point and UI definition
-
-## Data Flow
-
-1. **Function Creation**:
-   - User creates a function through the frontend
-   - Frontend sends function data to backend API
-   - Backend stores function metadata in database
-   - Backend builds Docker image for the function
-
-2. **Function Execution**:
-   - User executes a function through the frontend
-   - Frontend sends execution request to backend API
-   - Backend routes request to appropriate function
-   - Execution engine runs function in isolated environment
-   - Results are returned to user
-   - Execution metrics are stored in database
-
-3. **Metrics Collection**:
-   - Each function execution generates metrics
-   - Metrics are stored in database
-   - Metrics are aggregated for dashboard visualization
-
-## Virtualization Technologies
-
-### Docker
-
-Default virtualization technology used for function execution. Provides:
-- Container isolation
-- Resource limits
-- Environment consistency
-
-### gVisor
-
-Secondary virtualization technology that provides:
-- Enhanced security isolation
-- Additional sandboxing of functions
-- Different performance characteristics
-
-## Deployment
-
-The platform can be deployed using Docker Compose, which sets up:
-- Backend API container
-- Frontend container
-- Database container
-
-## Performance Comparison
-
-The platform includes tools for comparing the performance of different virtualization technologies:
-- Execution time measurement
-- Statistical analysis
-- Visualization of performance differences
+### 3. Console Frontend (`frontend/`)
+- React + TypeScript + Tailwind CSS console built with Vite.
+- Four views: **Overview** (KPIs, hourly latency/volume SVG chart, runtime isolation capabilities), **Functions** (master-detail editor, invocation console, curl generator, build history), **Benchmarks** (statistical runtime comparisons), and **Executions** (filterable invocation audit log).

@@ -1,33 +1,29 @@
-// Function code
+const RESULT_MARKER = "__FAAS_RESULT__:";
+
+// User function code
 {{FUNCTION_CODE}}
 
-/**
- * Function handler that will be called by the execution engine
- */
-function handler(event) {
-    return main(event);
+function loadEvent() {
+  const b64 = process.env.EVENT_DATA_B64;
+  if (b64) {
+    const raw = Buffer.from(b64, "base64").toString("utf8").trim();
+    return raw ? JSON.parse(raw) : {};
+  }
+  const fs = require("fs");
+  const raw = fs.readFileSync(0, "utf8").trim();
+  return raw ? JSON.parse(raw) : {};
 }
 
-// Read event data from stdin
-const readline = require('readline');
-const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stdout,
-    terminal: false
-});
+async function run() {
+  if (typeof main !== "function") {
+    throw new Error("Function must define a `main(event)` entrypoint");
+  }
+  const event = loadEvent();
+  const result = await Promise.resolve(main(event));
+  process.stdout.write(`\n${RESULT_MARKER}${JSON.stringify(result === undefined ? null : result)}\n`);
+}
 
-let eventData = '';
-rl.on('line', (line) => {
-    eventData += line;
-});
-
-rl.on('close', () => {
-    // Parse event data
-    const event = JSON.parse(eventData);
-    
-    // Call the handler and get the result
-    const result = handler(event);
-    
-    // Output the result as JSON
-    console.log(JSON.stringify(result));
+run().catch((err) => {
+  console.error(err && err.stack ? err.stack : String(err));
+  process.exit(1);
 });
